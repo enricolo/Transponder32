@@ -2,9 +2,9 @@
 #include <SdFat.h>            // High-performance SD card library
 #include <TinyGPS++.h>        // GPS parsing library
 #include <BluetoothSerial.h>  // ESP32 Bluetooth Classic
+#include <esp_sleep.h>        // Deep sleep support
 
 // -------------------- DEBUG --------------------
-// Set to 0 to disable all debug output (e.g. for production)
 #define DEBUG 1
 
 #if DEBUG
@@ -38,6 +38,9 @@
 #define SD_SPACE_CHECK_INTERVAL 120
 #define SD_FLUSH_INTERVAL 50
 
+// Button debounce time in milliseconds
+#define BUTTON_DEBOUNCE_MS 300
+
 // -------------------- GLOBAL OBJECTS --------------------
 SdFat SD;
 BluetoothSerial BT;
@@ -49,10 +52,14 @@ SemaphoreHandle_t logFileMutex;
 SemaphoreHandle_t gpsMutex;
 
 // -------------------- SYSTEM STATE FLAGS --------------------
-volatile bool gpsConnected = false;
-volatile bool sdConnected  = false;
-volatile bool isBTActive   = false;
+volatile bool gpsConnected        = false;
+volatile bool sdConnected         = false;
+volatile bool isBTActive          = false;
 volatile unsigned long btLastActivity = 0;
+
+// -------------------- SHUTDOWN FLAG --------------------
+volatile bool shutdownRequested   = false;
+volatile unsigned long lastButtonPress = 0;
 
 char activeLogFilename[32] = {0};
 uint32_t recordCount = 0;
@@ -71,12 +78,70 @@ struct GpsRecord {
 };
 
 ////////////////////////////////////////////////////////////////
+// BUTTON ISR — debounced, sets shutdown flag
+////////////////////////////////////////////////////////////////
+void IRAM_ATTR onShutdownButton() {
+  unsigned long now = millis();
+  if (now - lastButtonPress > BUTTON_DEBOUNCE_MS) {
+    lastButtonPress = now;
+    shutdownRequested = true;
+  }
+}
+
+////////////////////////////////////////////////////////////////
+// CLEAN SHUTDOWN — flush/close SD, sleep indefinitely
+// Call from any task when shutdownRequested is true
+////////////////////////////////////////////////////////////////
+void performShutdown() {
+  DBG_F("[SHUTDOWN] Clean shutdown initiated...");
+
+  // Prevent SD task from accepting more records
+  sdConnected = false;
+
+  // Flush and close the log file
+  xSemaphoreTake(logFileMutex, portMAX_DELAY);
+  if (logFile) {
+    logFile.flush();
+    logFile.close();
+    DBG_F("[SHUTDOWN] Log file flushed and closed OK.");
+  } else {
+    DBG_F("[SHUTDOWN] No open log file to close.");
+  }
+  xSemaphoreGive(logFileMutex);
+
+  // Turn off all LEDs
+  digitalWrite(LED_GPS_PIN,   LOW);
+  digitalWrite(LED_BT_PIN,    LOW);
+  digitalWrite(LED_ERROR_PIN, LOW);
+
+  // Triple-blink all LEDs to signal safe shutdown
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(LED_GPS_PIN,   HIGH);
+    digitalWrite(LED_ERROR_PIN, HIGH);
+    vTaskDelay(pdMS_TO_TICKS(300));
+    digitalWrite(LED_GPS_PIN,   LOW);
+    digitalWrite(LED_ERROR_PIN, LOW);
+    vTaskDelay(pdMS_TO_TICKS(300));
+  }
+
+  DBG_F("[SHUTDOWN] Entering deep sleep. Press BUTTON_PIN to wake.");
+  Serial.flush();
+
+  // Configure BUTTON_PIN (GPIO 4) as EXT0 wakeup source
+  // FALLING edge (active LOW with INPUT_PULLUP) → wake on LOW (button pressed)
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)BUTTON_PIN, 0);
+
+  esp_deep_sleep_start();
+  // Execution never reaches here — ESP32 reboots on wake
+}
+
+////////////////////////////////////////////////////////////////
 // SD CARD INITIALIZATION
 ////////////////////////////////////////////////////////////////
 bool initSD() {
   DBG_F("[SD] Initializing SD card...");
 
-  if (!SD.begin(SdSpiConfig(SD_CS_PIN, SHARED_SPI, SD_SCK_MHZ(4)))) {
+  if (!SD.begin(SdSpiConfig(SD_CS_PIN, SHARED_SPI, SD_SCK_MHZ(2)))) {
     DBG_F("[SD] ERROR: Init failed. Check wiring and card format (must be FAT32).");
     currentError = SD_ERROR;
     return false;
@@ -223,6 +288,13 @@ void gpsTask(void *parameter) {
 
   while (true) {
 
+    // Check shutdown flag — GPS task defers actual shutdown to sdTask
+    // but stops filling the queue
+    if (shutdownRequested) {
+      DBG_F("[GPS] Shutdown flag detected — GPS task suspending.");
+      vTaskSuspend(NULL);
+    }
+
     while (Serial2.available()) {
       gps.encode(Serial2.read());
     }
@@ -266,7 +338,6 @@ void gpsTask(void *parameter) {
             record.dateTime, record.lat, record.lon,
             record.alt, record.speed, record.sats, record.hdop);
     } else if (!valid) {
-      // Log waiting-for-fix status every ~5 seconds (25 * 200ms)
       static uint32_t noFixCounter = 0;
       noFixCounter++;
       if (noFixCounter % 25 == 0) {
@@ -303,7 +374,18 @@ void sdTask(void *parameter) {
 
   while (true) {
 
-    if (xQueueReceive(gpsQueue, &record, portMAX_DELAY)) {
+    // --- Shutdown check — highest priority ---
+    if (shutdownRequested) {
+      performShutdown();
+      // Never returns — ESP32 enters deep sleep
+    }
+
+    if (xQueueReceive(gpsQueue, &record, pdMS_TO_TICKS(500))) {
+
+      // Check shutdown again after unblocking from queue wait
+      if (shutdownRequested) {
+        performShutdown();
+      }
 
       DBG_F("[SD] Record received from queue.");
 
@@ -335,7 +417,7 @@ void sdTask(void *parameter) {
           writeOk = (written > 0);
           if (writeSuccessCount % SD_FLUSH_INTERVAL == 0) {
             logFile.flush();
-}
+          }
         } else {
           DBG_F("[SD] ERROR: logFile handle is invalid.");
         }
@@ -374,6 +456,12 @@ void bluetoothTask(void *parameter) {
   bool wasConnected = false;
 
   while (true) {
+
+    if (shutdownRequested) {
+      DBG_F("[BT] Shutdown flag detected — stopping Bluetooth.");
+      BT.end();
+      vTaskSuspend(NULL);
+    }
 
     bool isConnected = BT.hasClient();
 
@@ -416,6 +504,12 @@ void bluetoothTask(void *parameter) {
           }
           xSemaphoreGive(logFileMutex);
         }
+        else if (command == "SHUTDOWN") {
+          // Also allow triggering shutdown via Bluetooth
+          DBG_F("[BT] SHUTDOWN command received via Bluetooth.");
+          BT.println("Shutting down...");
+          shutdownRequested = true;
+        }
         else {
           DBG_F("[BT] Unknown command: '%s'", command.c_str());
           BT.printf("Unknown command: %s\n", command.c_str());
@@ -450,6 +544,11 @@ void ledControlTask(void *parameter) {
   DBG_F("[LED] Task started.");
 
   while (true) {
+
+    if (shutdownRequested) {
+      vTaskSuspend(NULL);
+    }
+
     digitalWrite(LED_GPS_PIN, gpsConnected ? HIGH : LOW);
 
     if (currentError != NO_ERROR) {
@@ -471,6 +570,14 @@ void setup() {
   Serial.begin(115200);
   while (!Serial) delay(10);
 
+  // Check if we woke from deep sleep via button
+  esp_sleep_wakeup_cause_t wakeReason = esp_sleep_get_wakeup_cause();
+  if (wakeReason == ESP_SLEEP_WAKEUP_EXT0) {
+    DBG_F("[INIT] Woke from deep sleep via button press.");
+  } else {
+    DBG_F("[INIT] Cold boot.");
+  }
+
   DBG_F("[INIT] === ESP32 GPS Logger booting ===");
   DBG_F("[INIT] Compiled: %s %s", __DATE__, __TIME__);
 
@@ -481,7 +588,10 @@ void setup() {
   pinMode(LED_BT_PIN,    OUTPUT);
   pinMode(LED_ERROR_PIN, OUTPUT);
   pinMode(BUTTON_PIN,    INPUT_PULLUP);
-  DBG_F("[INIT] GPIO pins configured.");
+
+  // Attach shutdown button interrupt
+  attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), onShutdownButton, FALLING);
+  DBG_F("[INIT] GPIO pins configured. Shutdown button armed on pin %d.", BUTTON_PIN);
 
   logFileMutex = xSemaphoreCreateMutex();
   gpsMutex     = xSemaphoreCreateMutex();
@@ -500,10 +610,11 @@ void setup() {
   DBG_F("[INIT] GPS queue created (size: %d records of %d bytes each).",
         QUEUE_SIZE, sizeof(GpsRecord));
 
-  xTaskCreate(gpsTask,       "GPS Task", 4096, NULL, 1, NULL);
-  xTaskCreate(sdTask,        "SD Task",  4096, NULL, 2, NULL);
-  xTaskCreate(bluetoothTask, "BT Task",  4096, NULL, 1, NULL);
+  
   xTaskCreate(ledControlTask,"LED Task", 2048, NULL, 1, NULL);
+  xTaskCreate(bluetoothTask, "BT Task",  4096, NULL, 1, NULL);
+  xTaskCreate(sdTask,        "SD Task",  4096, NULL, 2, NULL);
+  xTaskCreate(gpsTask,       "GPS Task", 4096, NULL, 1, NULL);
   DBG_F("[INIT] All tasks created. Handing over to FreeRTOS scheduler.");
 }
 
