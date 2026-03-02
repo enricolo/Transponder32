@@ -41,12 +41,16 @@
 // Button debounce time in milliseconds
 #define BUTTON_DEBOUNCE_MS 300
 
+// Bluetooth file transfer chunk size (bytes)
+#define BT_UPLOAD_CHUNK_SIZE 512
+
 // -------------------- GLOBAL OBJECTS --------------------
 SdFat SD;
 BluetoothSerial BT;
 TinyGPSPlus gps;
 
 QueueHandle_t gpsQueue;
+TaskHandle_t  gpsTaskHandle = NULL;
 FsFile logFile;
 SemaphoreHandle_t logFileMutex;
 SemaphoreHandle_t gpsMutex;
@@ -445,6 +449,115 @@ void sdTask(void *parameter) {
 }
 
 ////////////////////////////////////////////////////////////////
+// BT HELPER — LIST all files on SD card
+////////////////////////////////////////////////////////////////
+void btListFiles() {
+  if (!sdConnected) {
+    BT.println("ERROR: SD not available");
+    DBG_F("[BT] LIST failed — SD not connected.");
+    return;
+  }
+
+  FsFile root;
+  root.open("/");
+
+  FsFile entry;
+  char entryName[32];
+  uint8_t fileCount = 0;
+
+  BT.println("BEGIN LIST");
+  while (entry.openNext(&root, O_RDONLY)) {
+    if (!entry.isDir()) {
+      entry.getName(entryName, sizeof(entryName));
+      uint32_t fileSize = entry.fileSize();
+      BT.printf("%s %lu\n", entryName, (unsigned long)fileSize);
+      DBG_F("[BT] LIST entry: %s (%lu bytes)", entryName, (unsigned long)fileSize);
+      fileCount++;
+    }
+    entry.close();
+  }
+  root.close();
+
+  BT.printf("END LIST (%u files)\n", fileCount);
+  DBG_F("[BT] LIST complete — %u file(s) sent.", fileCount);
+}
+
+////////////////////////////////////////////////////////////////
+// BT HELPER — UPLOAD a named file from SD over Bluetooth
+// Protocol:
+//   → client sends:  UPLOAD <filename>
+//   ← device sends:  BEGIN FILE <filename> <size>\n
+//                    <raw bytes in BT_UPLOAD_CHUNK_SIZE chunks>
+//                    END FILE\n
+//   or on error:     ERROR: <reason>\n
+////////////////////////////////////////////////////////////////
+void btUploadFile(const char *filename) {
+  if (!sdConnected) {
+    BT.println("ERROR: SD not available");
+    DBG_F("[BT] UPLOAD failed — SD not connected.");
+    return;
+  }
+
+  // Build full path (prefix '/' if not present)
+  char fullPath[36];
+  if (filename[0] == '/') {
+    strncpy(fullPath, filename, sizeof(fullPath) - 1);
+  } else {
+    snprintf(fullPath, sizeof(fullPath), "/%s", filename);
+  }
+
+  // Check if trying to upload the currently open log file — flush first
+  xSemaphoreTake(logFileMutex, portMAX_DELAY);
+  bool isActiveLog = (strcmp(fullPath, activeLogFilename) == 0);
+  if (isActiveLog && logFile) {
+    logFile.flush();
+    DBG_F("[BT] UPLOAD: flushed active log before reading.");
+  }
+  xSemaphoreGive(logFileMutex);
+
+  FsFile uploadFile = SD.open(fullPath, O_RDONLY);
+  if (!uploadFile) {
+    BT.printf("ERROR: File not found: %s\n", fullPath);
+    DBG_F("[BT] UPLOAD ERROR: cannot open %s", fullPath);
+    return;
+  }
+
+  // Pause GPS task so it doesn't compete for SPI/SD bus during transfer
+  if (gpsTaskHandle) {
+    vTaskSuspend(gpsTaskHandle);
+    gpsConnected = false;
+    DBG_F("[BT] UPLOAD: GPS task suspended.");
+  }
+
+  uint32_t fileSize = uploadFile.fileSize();
+  DBG_F("[BT] UPLOAD starting: %s (%lu bytes)", fullPath, (unsigned long)fileSize);
+
+  BT.printf("BEGIN FILE %s %lu\n", fullPath, (unsigned long)fileSize);
+
+  uint8_t chunkBuf[BT_UPLOAD_CHUNK_SIZE];
+  uint32_t totalSent = 0;
+
+  while (uploadFile.available()) {
+    int bytesRead = uploadFile.read(chunkBuf, sizeof(chunkBuf));
+    if (bytesRead <= 0) break;
+    BT.write(chunkBuf, bytesRead);
+    totalSent += bytesRead;
+    btLastActivity = millis();  // Keep BT session alive during transfer
+    DBG_F("[BT] UPLOAD progress: %lu / %lu bytes", (unsigned long)totalSent, (unsigned long)fileSize);
+  }
+
+  uploadFile.close();
+  BT.println("\nEND FILE");
+  DBG_F("[BT] UPLOAD complete: %lu bytes sent for %s", (unsigned long)totalSent, fullPath);
+
+  // Resume GPS task
+  if (gpsTaskHandle) {
+    vTaskResume(gpsTaskHandle);
+    DBG_F("[BT] UPLOAD: GPS task resumed.");
+  }
+}
+
+////////////////////////////////////////////////////////////////
 // BLUETOOTH TASK
 ////////////////////////////////////////////////////////////////
 void bluetoothTask(void *parameter) {
@@ -504,6 +617,21 @@ void bluetoothTask(void *parameter) {
           }
           xSemaphoreGive(logFileMutex);
         }
+        else if (command == "LIST") {
+          DBG_F("[BT] LIST command — enumerating SD files.");
+          btListFiles();
+        }
+        else if (command.startsWith("UPLOAD ")) {
+          String filename = command.substring(7);
+          filename.trim();
+          if (filename.length() == 0) {
+            BT.println("ERROR: Usage: UPLOAD <filename>");
+            DBG_F("[BT] UPLOAD command missing filename.");
+          } else {
+            DBG_F("[BT] UPLOAD command for file: '%s'", filename.c_str());
+            btUploadFile(filename.c_str());
+          }
+        }
         else if (command == "SHUTDOWN") {
           // Also allow triggering shutdown via Bluetooth
           DBG_F("[BT] SHUTDOWN command received via Bluetooth.");
@@ -513,6 +641,7 @@ void bluetoothTask(void *parameter) {
         else {
           DBG_F("[BT] Unknown command: '%s'", command.c_str());
           BT.printf("Unknown command: %s\n", command.c_str());
+          BT.println("Commands: STATUS | LIST | UPLOAD <filename> | CLOSE | SHUTDOWN");
         }
       }
 
@@ -614,7 +743,8 @@ void setup() {
   xTaskCreate(ledControlTask,"LED Task", 2048, NULL, 1, NULL);
   xTaskCreate(bluetoothTask, "BT Task",  4096, NULL, 1, NULL);
   xTaskCreate(sdTask,        "SD Task",  4096, NULL, 2, NULL);
-  xTaskCreate(gpsTask,       "GPS Task", 4096, NULL, 1, NULL);
+  xTaskCreate(gpsTask,       "GPS Task", 4096, NULL, 1, &gpsTaskHandle);
+  
   DBG_F("[INIT] All tasks created. Handing over to FreeRTOS scheduler.");
 }
 
